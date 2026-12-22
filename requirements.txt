@@ -1,4 +1,4 @@
 fastapi
 uvicorn[standard]
-yt-dlp
+yt-dlp==2026.12.12
 python-multipart
