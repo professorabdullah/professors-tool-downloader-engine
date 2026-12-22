@@ -1,18 +1,23 @@
 
 FROM python:3.12-slim
 
-# Install FFmpeg and required system tools
+# Install required system tools
 RUN apt-get update && apt-get install -y \
     ffmpeg \
     curl \
     ca-certificates \
+    unzip \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Deno for YouTube JavaScript support
-RUN curl -fsSL https://deno.land/install.sh | sh
-
+# Configure Deno
 ENV DENO_INSTALL="/root/.deno"
 ENV PATH="${DENO_INSTALL}/bin:${PATH}"
+
+# Install Deno
+RUN curl -fsSL https://deno.land/install.sh | sh
+
+# Verify Deno installation
+RUN deno --version
 
 # Set working directory
 WORKDIR /app
