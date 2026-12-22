@@ -4,6 +4,7 @@ import re
 import uuid
 import shutil
 import tempfile
+import base64
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -37,6 +38,8 @@ ALLOWED_DOMAINS = (
     "fb.com",
 )
 
+YOUTUBE_COOKIE_FILE = "/tmp/professor-youtube-cookies.txt"
+
 
 class VideoRequest(BaseModel):
     url: str
@@ -45,6 +48,41 @@ class VideoRequest(BaseModel):
 class DownloadRequest(BaseModel):
     url: str
     format_id: str
+
+
+def setup_youtube_cookies(url):
+    """Load private YouTube cookies from Render environment."""
+    if platform_name(url) != "YouTube":
+        return None
+
+    encoded = os.environ.get("YOUTUBE_COOKIES_BASE64", "").strip()
+
+    if not encoded:
+        return None
+
+    try:
+        cookie_data = base64.b64decode(
+            encoded,
+            validate=True
+        ).decode("utf-8")
+
+        if (
+            "Netscape HTTP Cookie File" not in cookie_data
+            and "HTTP Cookie File" not in cookie_data
+        ):
+            raise ValueError("Invalid Netscape cookie file.")
+
+        with open(YOUTUBE_COOKIE_FILE, "w", encoding="utf-8") as file:
+            file.write(cookie_data)
+
+        os.chmod(YOUTUBE_COOKIE_FILE, 0o600)
+
+        return YOUTUBE_COOKIE_FILE
+
+    except Exception:
+        raise Exception(
+            "YouTube cookies are invalid. Export cookies in Netscape format and update Render environment."
+        )
 
 
 def normalize_url(value):
@@ -117,6 +155,11 @@ def get_video_info(url):
         },
     }
 
+    cookie_file = setup_youtube_cookies(url)
+
+    if cookie_file:
+        options["cookiefile"] = cookie_file
+
     with yt_dlp.YoutubeDL(options) as ydl:
         info = ydl.extract_info(url, download=False)
 
@@ -141,11 +184,8 @@ def get_video_info(url):
 
         size = item.get("filesize") or item.get("filesize_approx")
 
-        # Add best audio to video-only formats
         if item.get("acodec") == "none":
-            download_format = (
-                f"{format_id}+bestaudio/best"
-            )
+            download_format = f"{format_id}+bestaudio/best"
         else:
             download_format = str(format_id)
 
@@ -168,18 +208,14 @@ def get_video_info(url):
     formats = list(unique.values())
 
     if not formats:
-        raise Exception(
-            "No downloadable video formats found."
-        )
+        raise Exception("No downloadable video formats found.")
 
     return {
         "title": info.get("title", "Video"),
         "thumbnail": info.get("thumbnail", ""),
         "platform": platform_name(url),
         "uploader": info.get("uploader", ""),
-        "duration_str": str(
-            info.get("duration_string", "")
-        ),
+        "duration_str": str(info.get("duration_string", "")),
         "formats": formats
     }
 
@@ -189,21 +225,14 @@ def download_video(url, format_id, folder):
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-
-        # Selected video + audio
         "format": format_id,
-
-        # Merge separate streams into MP4
         "merge_output_format": "mp4",
-
         "outtmpl": os.path.join(
             folder, "%(title).120B.%(ext)s"
         ),
-
         "socket_timeout": 40,
         "retries": 3,
         "fragment_retries": 3,
-
         "http_headers": {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -212,6 +241,11 @@ def download_video(url, format_id, folder):
             )
         },
     }
+
+    cookie_file = setup_youtube_cookies(url)
+
+    if cookie_file:
+        options["cookiefile"] = cookie_file
 
     with yt_dlp.YoutubeDL(options) as ydl:
         ydl.download([url])
@@ -225,9 +259,7 @@ def download_video(url, format_id, folder):
     ]
 
     if not files:
-        raise Exception(
-            "Video file was not created."
-        )
+        raise Exception("Video file was not created.")
 
     return max(files, key=lambda item: item.stat().st_size)
 
@@ -300,9 +332,7 @@ async def video_download(data: DownloadRequest):
             detail="Invalid format selection."
         )
 
-    folder = tempfile.mkdtemp(
-        prefix="professor_"
-    )
+    folder = tempfile.mkdtemp(prefix="professor_")
 
     try:
         file_path = await run_in_threadpool(
@@ -340,10 +370,7 @@ async def video_download(data: DownloadRequest):
         }
 
     except Exception as error:
-        shutil.rmtree(
-            folder,
-            ignore_errors=True
-        )
+        shutil.rmtree(folder, ignore_errors=True)
 
         raise HTTPException(
             status_code=502,
@@ -365,10 +392,7 @@ def get_file(token: str):
     folder = item["folder"]
 
     if not os.path.isfile(file_path):
-        shutil.rmtree(
-            folder,
-            ignore_errors=True
-        )
+        shutil.rmtree(folder, ignore_errors=True)
 
         raise HTTPException(
             status_code=404,
