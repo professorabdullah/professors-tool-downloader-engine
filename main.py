@@ -1,0 +1,290 @@
+
+import os
+import re
+import uuid
+import shutil
+import tempfile
+from pathlib import Path
+from urllib.parse import urlparse
+
+import yt_dlp
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
+from pydantic import BaseModel
+
+app = FastAPI(title="PROFESSOR'S TOOL ENGINE")
+
+DOWNLOADS = {}
+
+ALLOWED_DOMAINS = (
+    "youtube.com",
+    "youtu.be",
+    "instagram.com",
+    "tiktok.com",
+)
+
+
+class VideoRequest(BaseModel):
+    url: str
+
+
+class DownloadRequest(BaseModel):
+    url: str
+    format_id: str
+
+
+def validate_url(value):
+    try:
+        parsed = urlparse(value.strip())
+        host = (parsed.hostname or "").lower()
+
+        return (
+            parsed.scheme == "https"
+            and any(
+                host == domain or host.endswith("." + domain)
+                for domain in ALLOWED_DOMAINS
+            )
+        )
+    except Exception:
+        return False
+
+
+def platform_name(url):
+    host = urlparse(url).hostname.lower()
+
+    if "youtube" in host or host == "youtu.be":
+        return "YouTube"
+    if "instagram" in host:
+        return "Instagram"
+    if "tiktok" in host:
+        return "TikTok"
+
+    return "Unknown"
+
+
+def get_video_info(url):
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "socket_timeout": 25,
+    }
+
+    with yt_dlp.YoutubeDL(options) as ydl:
+        info = ydl.extract_info(url, download=False)
+
+    formats = []
+
+    for item in info.get("formats", []):
+        if item.get("vcodec") == "none":
+            continue
+
+        format_id = item.get("format_id")
+
+        if not format_id:
+            continue
+
+        height = item.get("height")
+        quality = (
+            f"{height}p"
+            if height
+            else item.get("format_note", "Available")
+        )
+
+        size = item.get("filesize") or item.get("filesize_approx")
+
+        formats.append({
+            "format_id": str(format_id),
+            "quality": str(quality),
+            "ext": item.get("ext", "mp4"),
+            "filesize_str": (
+                f"{size / 1048576:.1f} MB"
+                if size else "Unknown"
+            ),
+            "media_type": "video"
+        })
+
+    # Remove duplicate format IDs
+    unique = {}
+    for item in formats:
+        unique[item["format_id"]] = item
+
+    formats = list(unique.values())
+
+    return {
+        "title": info.get("title", "Video"),
+        "thumbnail": info.get("thumbnail", ""),
+        "platform": platform_name(url),
+        "uploader": info.get("uploader", ""),
+        "duration_str": (
+            str(info.get("duration_string", ""))
+        ),
+        "formats": formats
+    }
+
+
+def download_video(url, format_id, folder):
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "format": format_id,
+        "merge_output_format": "mp4",
+        "outtmpl": os.path.join(
+            folder, "%(title).120B.%(ext)s"
+        ),
+        "socket_timeout": 30,
+    }
+
+    with yt_dlp.YoutubeDL(options) as ydl:
+        ydl.download([url])
+
+    files = [
+        item for item in Path(folder).iterdir()
+        if item.is_file()
+    ]
+
+    if not files:
+        raise Exception("Video file was not created.")
+
+    return files[0]
+
+
+@app.get("/")
+def home():
+    return {
+        "success": True,
+        "message": "PROFESSOR'S TOOL Engine is running!"
+    }
+
+
+@app.get("/api/health")
+def health():
+    return {
+        "success": True,
+        "engine": "PROFESSOR'S TOOL",
+        "status": "online"
+    }
+
+
+@app.post("/dl/info")
+async def video_info(data: VideoRequest):
+    url = data.url.strip()
+
+    if not validate_url(url):
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported or invalid video URL."
+        )
+
+    try:
+        result = await run_in_threadpool(
+            get_video_info, url
+        )
+
+        return {
+            "success": True,
+            **result
+        }
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=502,
+            detail=str(error)[:500]
+        )
+
+
+@app.post("/dl/download")
+async def video_download(data: DownloadRequest):
+    url = data.url.strip()
+    format_id = data.format_id.strip()
+
+    if not validate_url(url):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid video URL."
+        )
+
+    if (
+        not format_id
+        or len(format_id) > 100
+        or not re.fullmatch(r"[A-Za-z0-9._+-]+", format_id)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid format selection."
+        )
+
+    folder = tempfile.mkdtemp(prefix="professor_")
+
+    try:
+        file_path = await run_in_threadpool(
+            download_video,
+            url,
+            format_id,
+            folder
+        )
+
+        token = uuid.uuid4().hex
+        DOWNLOADS[token] = {
+            "path": str(file_path),
+            "folder": folder
+        }
+
+        size = file_path.stat().st_size
+
+        return {
+            "success": True,
+            "file_url": (
+                "https://" +
+                os.environ.get("RENDER_EXTERNAL_HOSTNAME", "localhost")
+                + "/files/" + token
+            ),
+            "filename": file_path.name,
+            "size": size,
+            "size_str": f"{size / 1048576:.1f} MB"
+        }
+
+    except Exception as error:
+        shutil.rmtree(folder, ignore_errors=True)
+
+        raise HTTPException(
+            status_code=502,
+            detail=str(error)[:500]
+        )
+
+
+@app.get("/files/{token}")
+def get_file(token: str):
+    item = DOWNLOADS.pop(token, None)
+
+    if not item:
+        raise HTTPException(
+            status_code=404,
+            detail="Download expired or not found."
+        )
+
+    file_path = item["path"]
+    folder = item["folder"]
+
+    if not os.path.isfile(file_path):
+        shutil.rmtree(folder, ignore_errors=True)
+        raise HTTPException(
+            status_code=404,
+            detail="File not found."
+        )
+
+    return FileResponse(
+        file_path,
+        filename=os.path.basename(file_path),
+        media_type="application/octet-stream",
+        background=BackgroundTask(
+            shutil.rmtree,
+            folder,
+            ignore_errors=True
+        )
+    )
+    
