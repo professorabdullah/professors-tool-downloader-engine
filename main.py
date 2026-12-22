@@ -1,4 +1,3 @@
-
 import os
 import re
 import uuid
@@ -28,11 +27,15 @@ app.add_middleware(
 
 DOWNLOADS = {}
 
+# Facebook support added
 ALLOWED_DOMAINS = (
     "youtube.com",
     "youtu.be",
     "instagram.com",
     "tiktok.com",
+    "facebook.com",
+    "fb.watch",
+    "fb.com",
 )
 
 
@@ -45,13 +48,26 @@ class DownloadRequest(BaseModel):
     format_id: str
 
 
+def normalize_url(value):
+    value = value.strip()
+
+    if not value:
+        return ""
+
+    if not re.match(r"^https?://", value, re.IGNORECASE):
+        value = "https://" + value
+
+    return value
+
+
 def validate_url(value):
     try:
         parsed = urlparse(value.strip())
         host = (parsed.hostname or "").lower()
 
         return (
-            parsed.scheme == "https"
+            parsed.scheme in ("https", "http")
+            and host
             and any(
                 host == domain or host.endswith("." + domain)
                 for domain in ALLOWED_DOMAINS
@@ -62,14 +78,25 @@ def validate_url(value):
 
 
 def platform_name(url):
-    host = urlparse(url).hostname.lower()
+    host = (urlparse(url).hostname or "").lower()
 
-    if "youtube" in host or host == "youtu.be":
+    if "youtube.com" in host or host == "youtu.be":
         return "YouTube"
-    if "instagram" in host:
+
+    if "instagram.com" in host:
         return "Instagram"
-    if "tiktok" in host:
+
+    if "tiktok.com" in host:
         return "TikTok"
+
+    if (
+        "facebook.com" in host
+        or host == "fb.watch"
+        or host.endswith(".fb.watch")
+        or host == "fb.com"
+        or host.endswith(".fb.com")
+    ):
+        return "Facebook"
 
     return "Unknown"
 
@@ -80,7 +107,16 @@ def get_video_info(url):
         "no_warnings": True,
         "skip_download": True,
         "noplaylist": True,
-        "socket_timeout": 25,
+        "socket_timeout": 30,
+        "retries": 3,
+        "extractor_retries": 3,
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            )
+        },
     }
 
     with yt_dlp.YoutubeDL(options) as ydl:
@@ -98,6 +134,7 @@ def get_video_info(url):
             continue
 
         height = item.get("height")
+
         quality = (
             f"{height}p"
             if height
@@ -119,18 +156,24 @@ def get_video_info(url):
 
     # Remove duplicate format IDs
     unique = {}
+
     for item in formats:
         unique[item["format_id"]] = item
 
     formats = list(unique.values())
+
+    if not formats:
+        raise Exception(
+            "No downloadable video formats found for this link."
+        )
 
     return {
         "title": info.get("title", "Video"),
         "thumbnail": info.get("thumbnail", ""),
         "platform": platform_name(url),
         "uploader": info.get("uploader", ""),
-        "duration_str": (
-            str(info.get("duration_string", ""))
+        "duration_str": str(
+            info.get("duration_string", "")
         ),
         "formats": formats
     }
@@ -146,7 +189,16 @@ def download_video(url, format_id, folder):
         "outtmpl": os.path.join(
             folder, "%(title).120B.%(ext)s"
         ),
-        "socket_timeout": 30,
+        "socket_timeout": 40,
+        "retries": 3,
+        "fragment_retries": 3,
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            )
+        },
     }
 
     with yt_dlp.YoutubeDL(options) as ydl:
@@ -182,7 +234,7 @@ def health():
 
 @app.post("/dl/info")
 async def video_info(data: VideoRequest):
-    url = data.url.strip()
+    url = normalize_url(data.url)
 
     if not validate_url(url):
         raise HTTPException(
@@ -209,7 +261,7 @@ async def video_info(data: VideoRequest):
 
 @app.post("/dl/download")
 async def video_download(data: DownloadRequest):
-    url = data.url.strip()
+    url = normalize_url(data.url)
     format_id = data.format_id.strip()
 
     if not validate_url(url):
@@ -221,7 +273,10 @@ async def video_download(data: DownloadRequest):
     if (
         not format_id
         or len(format_id) > 100
-        or not re.fullmatch(r"[A-Za-z0-9._+-]+", format_id)
+        or not re.fullmatch(
+            r"[A-Za-z0-9._+-]+",
+            format_id
+        )
     ):
         raise HTTPException(
             status_code=400,
@@ -239,6 +294,7 @@ async def video_download(data: DownloadRequest):
         )
 
         token = uuid.uuid4().hex
+
         DOWNLOADS[token] = {
             "path": str(file_path),
             "folder": folder
@@ -249,9 +305,13 @@ async def video_download(data: DownloadRequest):
         return {
             "success": True,
             "file_url": (
-                "https://" +
-                os.environ.get("RENDER_EXTERNAL_HOSTNAME", "localhost")
-                + "/files/" + token
+                "https://"
+                + os.environ.get(
+                    "RENDER_EXTERNAL_HOSTNAME",
+                    "localhost"
+                )
+                + "/files/"
+                + token
             ),
             "filename": file_path.name,
             "size": size,
@@ -282,6 +342,7 @@ def get_file(token: str):
 
     if not os.path.isfile(file_path):
         shutil.rmtree(folder, ignore_errors=True)
+
         raise HTTPException(
             status_code=404,
             detail="File not found."
@@ -297,4 +358,3 @@ def get_file(token: str):
             ignore_errors=True
         )
     )
-    
