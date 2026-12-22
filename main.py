@@ -1,3 +1,4 @@
+
 import os
 import re
 import uuid
@@ -16,7 +17,6 @@ from pydantic import BaseModel
 
 app = FastAPI(title="PROFESSOR'S TOOL ENGINE")
 
-# CORS Configuration
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -27,7 +27,6 @@ app.add_middleware(
 
 DOWNLOADS = {}
 
-# Facebook support added
 ALLOWED_DOMAINS = (
     "youtube.com",
     "youtu.be",
@@ -67,7 +66,6 @@ def validate_url(value):
 
         return (
             parsed.scheme in ("https", "http")
-            and host
             and any(
                 host == domain or host.endswith("." + domain)
                 for domain in ALLOWED_DOMAINS
@@ -91,8 +89,8 @@ def platform_name(url):
 
     if (
         "facebook.com" in host
-        or host == "fb.watch"
         or host.endswith(".fb.watch")
+        or host == "fb.watch"
         or host == "fb.com"
         or host.endswith(".fb.com")
     ):
@@ -143,10 +141,18 @@ def get_video_info(url):
 
         size = item.get("filesize") or item.get("filesize_approx")
 
+        # Add best audio to video-only formats
+        if item.get("acodec") == "none":
+            download_format = (
+                f"{format_id}+bestaudio/best"
+            )
+        else:
+            download_format = str(format_id)
+
         formats.append({
-            "format_id": str(format_id),
+            "format_id": download_format,
             "quality": str(quality),
-            "ext": item.get("ext", "mp4"),
+            "ext": "mp4",
             "filesize_str": (
                 f"{size / 1048576:.1f} MB"
                 if size else "Unknown"
@@ -154,7 +160,6 @@ def get_video_info(url):
             "media_type": "video"
         })
 
-    # Remove duplicate format IDs
     unique = {}
 
     for item in formats:
@@ -164,7 +169,7 @@ def get_video_info(url):
 
     if not formats:
         raise Exception(
-            "No downloadable video formats found for this link."
+            "No downloadable video formats found."
         )
 
     return {
@@ -184,14 +189,21 @@ def download_video(url, format_id, folder):
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+
+        # Selected video + audio
         "format": format_id,
+
+        # Merge separate streams into MP4
         "merge_output_format": "mp4",
+
         "outtmpl": os.path.join(
             folder, "%(title).120B.%(ext)s"
         ),
+
         "socket_timeout": 40,
         "retries": 3,
         "fragment_retries": 3,
+
         "http_headers": {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -207,12 +219,17 @@ def download_video(url, format_id, folder):
     files = [
         item for item in Path(folder).iterdir()
         if item.is_file()
+        and item.suffix.lower() in (
+            ".mp4", ".mkv", ".webm", ".mov"
+        )
     ]
 
     if not files:
-        raise Exception("Video file was not created.")
+        raise Exception(
+            "Video file was not created."
+        )
 
-    return files[0]
+    return max(files, key=lambda item: item.stat().st_size)
 
 
 @app.get("/")
@@ -272,9 +289,9 @@ async def video_download(data: DownloadRequest):
 
     if (
         not format_id
-        or len(format_id) > 100
+        or len(format_id) > 150
         or not re.fullmatch(
-            r"[A-Za-z0-9._+-]+",
+            r"[A-Za-z0-9._+/-]+",
             format_id
         )
     ):
@@ -283,7 +300,9 @@ async def video_download(data: DownloadRequest):
             detail="Invalid format selection."
         )
 
-    folder = tempfile.mkdtemp(prefix="professor_")
+    folder = tempfile.mkdtemp(
+        prefix="professor_"
+    )
 
     try:
         file_path = await run_in_threadpool(
@@ -302,14 +321,16 @@ async def video_download(data: DownloadRequest):
 
         size = file_path.stat().st_size
 
+        hostname = os.environ.get(
+            "RENDER_EXTERNAL_HOSTNAME",
+            "localhost"
+        )
+
         return {
             "success": True,
             "file_url": (
                 "https://"
-                + os.environ.get(
-                    "RENDER_EXTERNAL_HOSTNAME",
-                    "localhost"
-                )
+                + hostname
                 + "/files/"
                 + token
             ),
@@ -319,7 +340,10 @@ async def video_download(data: DownloadRequest):
         }
 
     except Exception as error:
-        shutil.rmtree(folder, ignore_errors=True)
+        shutil.rmtree(
+            folder,
+            ignore_errors=True
+        )
 
         raise HTTPException(
             status_code=502,
@@ -341,7 +365,10 @@ def get_file(token: str):
     folder = item["folder"]
 
     if not os.path.isfile(file_path):
-        shutil.rmtree(folder, ignore_errors=True)
+        shutil.rmtree(
+            folder,
+            ignore_errors=True
+        )
 
         raise HTTPException(
             status_code=404,
@@ -351,10 +378,11 @@ def get_file(token: str):
     return FileResponse(
         file_path,
         filename=os.path.basename(file_path),
-        media_type="application/octet-stream",
+        media_type="video/mp4",
         background=BackgroundTask(
             shutil.rmtree,
             folder,
             ignore_errors=True
         )
     )
+    
