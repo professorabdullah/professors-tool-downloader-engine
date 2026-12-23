@@ -7,6 +7,7 @@ import tempfile
 import base64
 from pathlib import Path
 from urllib.parse import urlparse
+from urllib.request import Request, urlopen
 
 import yt_dlp
 from fastapi import FastAPI, HTTPException
@@ -36,6 +37,8 @@ ALLOWED_DOMAINS = (
     "facebook.com",
     "fb.watch",
     "fb.com",
+    "xhslink.com",
+    "xiaohongshu.com",
 )
 
 YOUTUBE_COOKIE_FILE = "/tmp/professor-youtube-cookies.txt"
@@ -51,11 +54,12 @@ class DownloadRequest(BaseModel):
 
 
 def setup_youtube_cookies(url):
-    """Load private YouTube cookies from Render environment."""
     if platform_name(url) != "YouTube":
         return None
 
-    encoded = os.environ.get("YOUTUBE_COOKIES_BASE64", "").strip()
+    encoded = os.environ.get(
+        "YOUTUBE_COOKIES_BASE64", ""
+    ).strip()
 
     if not encoded:
         return None
@@ -70,9 +74,13 @@ def setup_youtube_cookies(url):
             "Netscape HTTP Cookie File" not in cookie_data
             and "HTTP Cookie File" not in cookie_data
         ):
-            raise ValueError("Invalid Netscape cookie file.")
+            raise ValueError("Invalid cookie file.")
 
-        with open(YOUTUBE_COOKIE_FILE, "w", encoding="utf-8") as file:
+        with open(
+            YOUTUBE_COOKIE_FILE,
+            "w",
+            encoding="utf-8"
+        ) as file:
             file.write(cookie_data)
 
         os.chmod(YOUTUBE_COOKIE_FILE, 0o600)
@@ -81,7 +89,8 @@ def setup_youtube_cookies(url):
 
     except Exception:
         raise Exception(
-            "YouTube cookies are invalid. Export cookies in Netscape format and update Render environment."
+            "YouTube cookies are invalid. "
+            "Check Render environment."
         )
 
 
@@ -91,8 +100,42 @@ def normalize_url(value):
     if not value:
         return ""
 
-    if not re.match(r"^https?://", value, re.IGNORECASE):
+    if not re.match(
+        r"^https?://",
+        value,
+        re.IGNORECASE
+    ):
         value = "https://" + value
+
+    parsed = urlparse(value)
+    host = (parsed.hostname or "").lower()
+
+    # Resolve RedNote short links
+    if (
+        host == "xhslink.com"
+        or host.endswith(".xhslink.com")
+    ):
+        try:
+            request = Request(
+                value,
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Linux; Android 14) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/131.0.0.0 Mobile Safari/537.36"
+                    )
+                }
+            )
+
+            with urlopen(
+                request,
+                timeout=20
+            ) as response:
+                value = response.geturl()
+
+        except Exception:
+            # yt-dlp may still resolve the original link
+            pass
 
     return value
 
@@ -105,18 +148,25 @@ def validate_url(value):
         return (
             parsed.scheme in ("https", "http")
             and any(
-                host == domain or host.endswith("." + domain)
+                host == domain
+                or host.endswith("." + domain)
                 for domain in ALLOWED_DOMAINS
             )
         )
+
     except Exception:
         return False
 
 
 def platform_name(url):
-    host = (urlparse(url).hostname or "").lower()
+    host = (
+        urlparse(url).hostname or ""
+    ).lower()
 
-    if "youtube.com" in host or host == "youtu.be":
+    if (
+        "youtube.com" in host
+        or host == "youtu.be"
+    ):
         return "YouTube"
 
     if "instagram.com" in host:
@@ -133,6 +183,12 @@ def platform_name(url):
         or host.endswith(".fb.com")
     ):
         return "Facebook"
+
+    if (
+        "xiaohongshu.com" in host
+        or "xhslink.com" in host
+    ):
+        return "RedNote"
 
     return "Unknown"
 
@@ -161,7 +217,10 @@ def get_video_info(url):
         options["cookiefile"] = cookie_file
 
     with yt_dlp.YoutubeDL(options) as ydl:
-        info = ydl.extract_info(url, download=False)
+        info = ydl.extract_info(
+            url,
+            download=False
+        )
 
     formats = []
 
@@ -182,10 +241,15 @@ def get_video_info(url):
             else item.get("format_note", "Available")
         )
 
-        size = item.get("filesize") or item.get("filesize_approx")
+        size = (
+            item.get("filesize")
+            or item.get("filesize_approx")
+        )
 
         if item.get("acodec") == "none":
-            download_format = f"{format_id}+bestaudio/best"
+            download_format = (
+                f"{format_id}+bestaudio/best"
+            )
         else:
             download_format = str(format_id)
 
@@ -208,14 +272,18 @@ def get_video_info(url):
     formats = list(unique.values())
 
     if not formats:
-        raise Exception("No downloadable video formats found.")
+        raise Exception(
+            "No downloadable video formats found."
+        )
 
     return {
         "title": info.get("title", "Video"),
         "thumbnail": info.get("thumbnail", ""),
         "platform": platform_name(url),
         "uploader": info.get("uploader", ""),
-        "duration_str": str(info.get("duration_string", "")),
+        "duration_str": str(
+            info.get("duration_string", "")
+        ),
         "formats": formats
     }
 
@@ -228,7 +296,8 @@ def download_video(url, format_id, folder):
         "format": format_id,
         "merge_output_format": "mp4",
         "outtmpl": os.path.join(
-            folder, "%(title).120B.%(ext)s"
+            folder,
+            "%(title).120B.%(ext)s"
         ),
         "socket_timeout": 40,
         "retries": 3,
@@ -251,17 +320,26 @@ def download_video(url, format_id, folder):
         ydl.download([url])
 
     files = [
-        item for item in Path(folder).iterdir()
+        item
+        for item in Path(folder).iterdir()
         if item.is_file()
         and item.suffix.lower() in (
-            ".mp4", ".mkv", ".webm", ".mov"
+            ".mp4",
+            ".mkv",
+            ".webm",
+            ".mov"
         )
     ]
 
     if not files:
-        raise Exception("Video file was not created.")
+        raise Exception(
+            "Video file was not created."
+        )
 
-    return max(files, key=lambda item: item.stat().st_size)
+    return max(
+        files,
+        key=lambda item: item.stat().st_size
+    )
 
 
 @app.get("/")
@@ -293,7 +371,8 @@ async def video_info(data: VideoRequest):
 
     try:
         result = await run_in_threadpool(
-            get_video_info, url
+            get_video_info,
+            url
         )
 
         return {
@@ -332,7 +411,9 @@ async def video_download(data: DownloadRequest):
             detail="Invalid format selection."
         )
 
-    folder = tempfile.mkdtemp(prefix="professor_")
+    folder = tempfile.mkdtemp(
+        prefix="professor_"
+    )
 
     try:
         file_path = await run_in_threadpool(
@@ -366,11 +447,16 @@ async def video_download(data: DownloadRequest):
             ),
             "filename": file_path.name,
             "size": size,
-            "size_str": f"{size / 1048576:.1f} MB"
+            "size_str": (
+                f"{size / 1048576:.1f} MB"
+            )
         }
 
     except Exception as error:
-        shutil.rmtree(folder, ignore_errors=True)
+        shutil.rmtree(
+            folder,
+            ignore_errors=True
+        )
 
         raise HTTPException(
             status_code=502,
@@ -392,7 +478,10 @@ def get_file(token: str):
     folder = item["folder"]
 
     if not os.path.isfile(file_path):
-        shutil.rmtree(folder, ignore_errors=True)
+        shutil.rmtree(
+            folder,
+            ignore_errors=True
+        )
 
         raise HTTPException(
             status_code=404,
